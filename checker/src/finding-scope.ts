@@ -1,13 +1,17 @@
 // Mission-scope gate for incoming finding PRs (`presubmit`, `shrincs-gate`, and MCP `validate_draft`).
 // Enforces concrete `pins:` (`finding.pin-required`), unconditionally rejects `bitcoin-qt` / desktop Qt GUI findings
 // and unmodified upstream Bitcoin Core RPC / generic non-SHRINCS `net-node` code (with no prose keyword bypass),
+// rejects findings on excluded inventory-only / related-work-only pins and unsolicited informational findings on external software,
 // while leaving `validate` on merged historical `main` records untouched.
 import { parseFrontMatter } from "./frontmatter.ts";
 import { err, type Issue } from "./issues.ts";
-import type { Policy } from "./policy.ts";
+import { classifyRecordMission } from "./knowledge-web.ts";
+import type { PointsPolicy } from "./model.ts";
+import { DEFAULT_EXCLUDED_PIN_KEYS, type Policy } from "./policy.ts";
 import type { BranchInfo, PrFile } from "./pr.ts";
 
 const FINDING_MD_RE = /^findings\/FND-[^/]+\/finding\.md$/;
+const PIN_ID_PREFIX_RE = /^PIN-(?:R\d+|EXT)-/;
 const NET_NODE_REF_RE = /^(?:IMP-net-node|PIN-[A-Za-z0-9_-]+-net-node|COD-net-node-.+)$/;
 const NET_NODE_PIN_ID_RE = /^PIN-[A-Za-z0-9_-]+-net-node$/i;
 const NET_WALLET_TARGET_RE = /^(?:IMP-net-wallet|COD-net-wallet-.+)$/;
@@ -60,6 +64,7 @@ interface PinEntry {
 }
 
 interface LinkEntry {
+  type?: string;
   target?: string;
 }
 
@@ -93,21 +98,79 @@ function extractLinks(raw: unknown): LinkEntry[] {
   for (const item of raw) {
     if (!item || typeof item !== "object" || Array.isArray(item)) continue;
     const obj = item as Record<string, unknown>;
-    out.push({ target: typeof obj.target === "string" ? obj.target : undefined });
+    out.push({
+      type: typeof obj.type === "string" ? obj.type : undefined,
+      target: typeof obj.target === "string" ? obj.target : undefined,
+    });
   }
   return out;
+}
+
+function resolveExcludedPinKeys(policy?: Policy): Set<string> {
+  const fromStrata = policy?.strata?.inventory_only_pin_keys;
+  const dispatchReplenish = (policy?.dispatch as { replenish?: { excluded_pin_keys?: unknown } } | undefined)?.replenish;
+  const fromDispatch = Array.isArray(dispatchReplenish?.excluded_pin_keys)
+    ? dispatchReplenish.excluded_pin_keys.filter((k): k is string => typeof k === "string" && k.length > 0)
+    : undefined;
+  if (fromStrata === undefined && fromDispatch === undefined) {
+    return new Set<string>(DEFAULT_EXCLUDED_PIN_KEYS);
+  }
+  const keys = new Set<string>(fromStrata ?? []);
+  if (fromDispatch) {
+    for (const k of fromDispatch) keys.add(k);
+  }
+  return keys;
+}
+
+function pinKeyFromPinId(pinId: string | undefined): string | null {
+  if (!pinId || !PIN_ID_PREFIX_RE.test(pinId)) return null;
+  const key = pinId.replace(PIN_ID_PREFIX_RE, "");
+  return key.length > 0 ? key : null;
+}
+
+function matchExcludedPinKey(rawKey: string, excludedPins: ReadonlySet<string>): string | null {
+  if (excludedPins.has(rawKey)) return rawKey;
+  const lower = rawKey.toLowerCase();
+  for (const key of excludedPins) {
+    if (key.toLowerCase() === lower) return key;
+  }
+  return null;
+}
+
+function excludedKeyFromTarget(target: string, excludedPins: ReadonlySet<string>): string | null {
+  const fromPin = pinKeyFromPinId(target);
+  if (fromPin) return matchExcludedPinKey(fromPin, excludedPins);
+  if (target.startsWith("IMP-")) {
+    return matchExcludedPinKey(target.slice(4), excludedPins);
+  }
+  if (target.startsWith("COD-") || target.startsWith("SPC-")) {
+    const restLower = target.slice(4).toLowerCase();
+    for (const key of excludedPins) {
+      const keyLower = key.toLowerCase();
+      if (restLower === keyLower || restLower.startsWith(`${keyLower}-`)) return key;
+      if (keyLower.startsWith("impl-")) {
+        const shortLower = keyLower.slice(5);
+        if (shortLower.length > 0 && (restLower === shortLower || restLower.startsWith(`${shortLower}-`))) {
+          return key;
+        }
+      }
+    }
+  }
+  return null;
 }
 
 /** Check one parsed `finding.md` front-matter object against the mission-scope rules. */
 export function checkFindingRecordScope(
   filePath: string,
   data: Record<string, unknown>,
-  opts: { branch?: BranchInfo; body?: string } = {},
+  opts: { branch?: BranchInfo; body?: string; policy?: Policy; amendment?: boolean } = {},
 ): Issue[] {
   if (opts.branch?.kind === "maintainer") return [];
   const targets = Array.isArray(data.targets) ? data.targets.filter((t): t is string => typeof t === "string") : [];
   const pins = extractPins(data.pins);
   const links = extractLinks(data.links);
+  const task = typeof data.task === "string" ? data.task : "";
+  const effectiveTask = task || (opts.branch?.task ?? "");
   const title = typeof data.title === "string" ? data.title : "";
   const summary = typeof data.summary === "string" ? data.summary : "";
   const claim = typeof data.claim === "string" ? data.claim : "";
@@ -223,25 +286,94 @@ export function checkFindingRecordScope(
     }
   }
 
+  // Rule C: Reject findings scoped to excluded inventory-only / related-work-only pins
+  // (unified with `policy/dispatch.yaml` `replenish.excluded_pin_keys` and `policy/strata.yaml` `inventory_only_pin_keys`).
+  // Cross-comparisons that target an in-scope spec/code node and also pin an in-scope repository remain allowed.
+  // Amendments to a finding already on the base branch are exempt, so merged records can still be corrected.
+  const excludedPins = resolveExcludedPinKeys(opts.policy);
+  const concretePinKeys = pins
+    .map((p) => pinKeyFromPinId(p.pin))
+    .filter((k): k is string => k !== null);
+  const excludedPinHits = concretePinKeys
+    .map((k) => matchExcludedPinKey(k, excludedPins))
+    .filter((k): k is string => k !== null);
+  const inScopePinHits = concretePinKeys.filter((k) => matchExcludedPinKey(k, excludedPins) === null);
+  const excludedTargetHits = targets
+    .map((t) => excludedKeyFromTarget(t, excludedPins))
+    .filter((k): k is string => k !== null);
+  const allPinsExcluded = concretePinKeys.length > 0 && inScopePinHits.length === 0;
+  if (!opts.amendment && (allPinsExcluded || excludedTargetHits.length > 0)) {
+    const matchedKeys = [...new Set([...excludedPinHits, ...excludedTargetHits])].sort();
+    issues.push(
+      err(
+        filePath,
+        "finding.out-of-scope-excluded-pin",
+        `pins/targets [${matchedKeys.join(", ")}] are inventory-only or related-work-only repos outside active SHRINCS review scope`,
+      ),
+    );
+  }
+
+  // Rule U1: Reject unsolicited informational findings targeting external/inventory-only software
+  // while keeping core-protocol, core-consensus, core-node, and core-libraries (bdk-dev, rust-miniscript-dev) allowed (#47003).
+  // Amendments are exempt, so an author can still correct a merged finding or lower it to informational.
+  if (!opts.amendment && effectiveTask === "unsolicited-finding") {
+    const claimedSeverity = typeof data.claimed_severity === "string" ? data.claimed_severity : "";
+    const findingType = typeof data.finding_type === "string" ? data.finding_type : "";
+
+    if (claimedSeverity === "informational") {
+      const validPins = pins
+        .filter((p): p is { pin: string; path?: string; symbol?: string } => typeof p.pin === "string" && p.pin.length > 0)
+        .map((p) => ({ pin: p.pin, path: p.path ?? "", ...(p.symbol ? { symbol: p.symbol } : {}) }));
+      const validLinks = links
+        .filter((l): l is { type?: string; target: string } => typeof l.target === "string" && l.target.length > 0)
+        .map((l) => ({ type: l.type ?? "about", target: l.target }));
+      const cls = classifyRecordMission(
+        {
+          id: typeof data.id === "string" ? data.id : undefined,
+          targets,
+          pins: validPins,
+          links: validLinks,
+          findingType: findingType || undefined,
+          title,
+          summary,
+          claim,
+        },
+        undefined,
+        opts.policy?.strata,
+        opts.policy?.points as Partial<PointsPolicy> | undefined,
+      );
+      if (cls.missionTier === "auxiliary-apps" || cls.missionTier === "inventory-only") {
+        issues.push(
+          err(
+            filePath,
+            "finding.unsolicited-aux-informational",
+            "unsolicited informational findings targeting external/inventory-only ecosystem software are out of scope; submit low+ findings or use assigned tasks",
+          ),
+        );
+      }
+    }
+  }
+
   return issues;
 }
 
-/** Whether a parsed `finding.md` front-matter object violates the Qt/GUI or `net-node` mission-scope rules. */
+/** Whether a parsed `finding.md` front-matter object violates the Qt/GUI, `net-node`, excluded-pin, or unsolicited mission-scope rules. */
 export function isQtOrGenericNodeOutOfScope(
   data: Record<string, unknown>,
-  opts: { branch?: BranchInfo } = {},
+  opts: { branch?: BranchInfo; policy?: Policy } = {},
 ): boolean {
   return checkFindingRecordScope("<finding>", data, opts).length > 0;
 }
 
 /**
  * PR-level mission-scope check for added or modified `findings/FND-<id>/finding.md` files.
+ * Rules C (excluded pins) and U1 (unsolicited informational) apply to new files only: a `modified` finding is already on the base branch.
  * Maintainer PRs (`m/<slug>`) bypass this check; malformed front matter is left to schema validation.
  */
 export function checkFindingMissionScope(
   contents: Record<string, string>,
   files: PrFile[],
-  _policy: Policy,
+  policy: Policy,
   opts: { branch?: BranchInfo } = {},
 ): Issue[] {
   if (opts.branch?.kind === "maintainer") return [];
@@ -258,7 +390,9 @@ export function checkFindingMissionScope(
     } catch {
       continue;
     }
-    out.push(...checkFindingRecordScope(f.path, parsed.data, { branch: opts.branch, body: parsed.body }));
+    out.push(...checkFindingRecordScope(f.path, parsed.data, {
+      branch: opts.branch, body: parsed.body, policy, amendment: f.status === "modified",
+    }));
   }
   return out;
 }
