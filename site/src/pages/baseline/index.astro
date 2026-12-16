@@ -65,7 +65,7 @@ const current = repo.baselineCurrent;
               return (
                 <>
                   <tr id={d.id} class="pi-has-note" data-pin={d.id}>
-                    <th scope="row" class="pi-pin"><a href={`/node/${d.id}/`} class="mono pi-keep">{d.id}</a><span class="pi-sub">{d.title}</span></th>
+                    <th scope="row" class="pi-pin"><a href={`/node/${d.id}/`} class="mono pi-keep">{d.id}</a> <a href={`/errata/${d.id}/`} class="mono" data-pin-errata-link={d.id}>errata</a><span class="pi-sub">{d.title}</span></th>
                     <td>{d.role}{d.lane && <span class="pi-sub">lane: {d.lane}</span>}</td>
                     <td>{url ? <a href={url} class="mono">{d.repo}</a> : <span class="mono">{d.repo}</span>}<span class="pi-sub pi-hash"><HashText value={String(d.commit)} /> ({d.object_format})</span></td>
                     <td>{d.license}</td>

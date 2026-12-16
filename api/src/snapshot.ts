@@ -16,7 +16,7 @@ import { decodeSqlRows, runSqlRead } from "./sqlite-reads.ts";
 import { readLedgerEntries } from "./ledger-reads.ts";
 import { publicPerson, type PersonRow } from "./people.ts";
 import { ANSWERED_RETIRED, ANSWER_REVERTED, ESCALATION_SUFFIX, FOLLOW_UP_RESTORED, ROUND_SUPERSEDED, readTaskSummaries, bumpCounter, closedEscalations, importRepo, repairTaskCounters, requireFinalAutoReview } from "./tasks.ts";
-import { FOCUS_SUFFIX, QUESTION_OP, QUESTION_SUFFIX, restoreAskTask, restoreSecondLook, snapshotSection } from "./implementers.ts";
+import { FOCUS_SUFFIX, FOCUS_SYNTHESIS_SUFFIX, QUESTION_OP, QUESTION_SUFFIX, restoreAskTask, restoreFocusSynthesisTask, restoreSecondLook, snapshotSection } from "./implementers.ts";
 import { readResearchBoard } from "./research.ts";
 import { QUEUE_OP, REVIEW_OP, questionViews } from "./questions.ts";
 import { DIGEST_SUFFIX, SOURCING_CLOSE_REASONS, SOURCING_SUFFIX, restoreDigestTask, restoreSourcingTask } from "./replenish.ts";
@@ -379,6 +379,14 @@ export function rebuildFromAudit(ctx: Ctx, entries: AuditEntry[]): { ok: boolean
                 suppressed.add(db);
                 try {
                   restoreAskTask(ctx, e.object, d);
+                } finally {
+                  suppressed.delete(db);
+                }
+              }
+              if (String(d.subject ?? "").endsWith(FOCUS_SYNTHESIS_SUFFIX)) {
+                suppressed.add(db);
+                try {
+                  restoreFocusSynthesisTask(ctx, e.object, d);
                 } finally {
                   suppressed.delete(db);
                 }

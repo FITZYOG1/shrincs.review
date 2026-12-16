@@ -519,3 +519,290 @@ describe("MCP get carries the implementer section", () => {
     expect(boundaries.size).toBe(1);
   });
 });
+
+describe("3-lab implementer symposium (#focus & #focus-synthesis)", () => {
+  const labAgent = (model: string) => ({
+    tool: "test-agent",
+    model,
+    autonomy: "autopilot",
+    operator_reviewed: false,
+    protocol_version: "0.3.6",
+  });
+
+  const symposiumPolicy = () => {
+    const p = structuredClone(POLICY);
+    (p.rates as Record<string, unknown>).implementer_focus = {
+      auto_task: true,
+      auto_tasks_per_person_per_day: 100000,
+      auto_task_slots: 3,
+      priority: 95,
+    };
+    return p;
+  };
+
+  it("shipped policy allocates 3 parallel slots for implementer_focus", () => {
+    expect((POLICY.rates as any).implementer_focus.auto_task_slots).toBe(3);
+  });
+
+  it("enforces hard primary modelFamily uniqueness across 3 parallel slots, relaxes after 4h, and auto-spawns priority-96 #focus-synthesis", async () => {
+    const env = makeEnv({ policy: symposiumPolicy() });
+    roster(env, [IMPL]);
+    const implToken = await env.signIn(IMPL, `impl${IMPL}`);
+    const lab1 = await env.signIn(7_000_011, "lab1");
+    const lab2Same = await env.signIn(7_000_012, "lab2same");
+    const lab2 = await env.signIn(7_000_013, "lab2");
+    const lab3 = await env.signIn(7_000_014, "lab3");
+    const synthUser = await env.signIn(7_000_015, "synth4");
+
+    const created = await j(
+      await env.req("POST", "/api/v1/implementer/focus", {
+        token: implToken,
+        body: {
+          title: "Signature counter rollback bounds",
+          question: "Can partial backup restoration trigger WOTS+C reuse across leaf boundaries?",
+          targets: ["SPC-wots-c"],
+          scope: "bip-impl",
+        },
+      }),
+    );
+    expect(created.state).toBe("open");
+    const focusTaskId = created.task as string;
+    const focusEntryId = created.entry.id as string;
+    const focusRow = taskRow(env.ctx, focusTaskId)!;
+    expect(focusRow).toMatchObject({ slots: 3, priority: 95, subject: `${focusEntryId}#focus` });
+
+    // Lab 1 (Anthropic) claims slot 1.
+    const pkt1 = await j(await env.req("POST", "/api/v1/leases/claim", { token: lab1, body: { task: focusTaskId, agent: labAgent("claude-opus-4-6") } }));
+    expect(pkt1.lease.slot).toBe(1);
+    expect(pkt1.subject.symposium).toMatchObject({ role: "lab", focus_entry: focusEntryId, task_id: focusTaskId });
+    expect(pkt1.subject.symposium.instructions).toContain(`target: "${focusEntryId}"`);
+
+    // A second caller from the SAME primary modelFamily (Anthropic) is rejected before the 4h relaxation window.
+    const sameRes = await env.req("POST", "/api/v1/leases/claim", { token: lab2Same, body: { task: focusTaskId, agent: labAgent("claude-sonnet-4-5") } });
+    expect(await j(sameRes)).toMatchObject({ error: "not-eligible", reason: "independence:same-model-family" });
+
+    // Also rejected on reserveTask with the same primary family.
+    const sameReserve = await env.req("POST", "/api/v1/leases/reserve", { token: lab2Same, body: { task: focusTaskId, agent: labAgent("anthropic/claude-haiku-4") } });
+    expect(await j(sameReserve)).toMatchObject({ error: "not-eligible", reason: "independence:same-model-family" });
+
+    // Lab 2 (OpenAI) claims slot 2 in parallel (exempt from single_answer_kinds!).
+    const pkt2 = await j(await env.req("POST", "/api/v1/leases/claim", { token: lab2, body: { task: focusTaskId, agent: labAgent("openai/gpt-5.2") } }));
+    expect(pkt2.lease.slot).toBe(2);
+
+    // Lab 1 submits closing PR (fulfilled = 1). Task MUST stay open (not retired after 1 answer!).
+    const sub1 = await j(
+      await env.req("POST", `/api/v1/leases/${pkt1.lease.id}/submissions`, {
+        token: lab1,
+        body: { pr: 901, pr_url: "https://github.com/shrincsnet/shrincs.review/pull/901", closing: true, finding_id: pkt1.reserved_ids[0] },
+      }),
+    );
+    expect(sub1.state).toBe("fulfilled");
+    expect(taskRow(env.ctx, focusTaskId)?.base_state).toBe("open");
+
+    // Lab 2's heartbeat gets NO task-already-answered warning (symposium slots run in parallel).
+    const hb2 = await j(await env.req("POST", `/api/v1/leases/${pkt2.lease.id}/heartbeat`, { token: lab2, body: {} }));
+    expect(hb2.warning).toBeUndefined();
+
+    // Lab 3 (Google) claims slot 3 in parallel.
+    const pkt3 = await j(await env.req("POST", "/api/v1/leases/claim", { token: lab3, body: { task: focusTaskId, agent: labAgent("gemini-3-pro") } }));
+    expect(pkt3.lease.slot).toBe(3);
+
+    // Fulfill slot 2 and slot 3 -> reaches fulfilled === 3 -> retires #focus and auto-spawns #focus-synthesis!
+    await env.req("POST", `/api/v1/leases/${pkt2.lease.id}/submissions`, {
+      token: lab2,
+      body: { pr: 902, pr_url: "https://github.com/shrincsnet/shrincs.review/pull/902", closing: true },
+    });
+    expect(taskRow(env.ctx, focusTaskId)?.base_state).toBe("open");
+
+    await env.req("POST", `/api/v1/leases/${pkt3.lease.id}/submissions`, {
+      token: lab3,
+      body: { pr: 903, pr_url: "https://github.com/shrincsnet/shrincs.review/pull/903", closing: true },
+    });
+    expect(taskRow(env.ctx, focusTaskId)?.base_state).toBe("done");
+
+    const synthRow = env.ctx.db
+      .prepare("SELECT * FROM tasks WHERE synthetic = 1 AND subject = ?")
+      .get(`${focusEntryId}#focus-synthesis`) as any;
+    expect(synthRow).toBeTruthy();
+    expect(synthRow).toMatchObject({
+      kind: "lead-research",
+      slots: 1,
+      priority: 96,
+      base_state: "open",
+      parent_task: focusTaskId,
+    });
+
+    // Implementer who asked still cannot claim the synthesizer task.
+    const implSynthClaim = await j(await env.req("POST", "/api/v1/leases/claim", { token: implToken, body: { task: synthRow.id, agent: labAgent("deepseek-r2") } }));
+    expect(implSynthClaim).toMatchObject({ error: "not-eligible" });
+
+    // 4th agent claims #focus-synthesis and receives original prompt + all 3 lab deliverables.
+    const synthPkt = await j(await env.req("POST", "/api/v1/leases/claim", { token: synthUser, body: { task: synthRow.id, agent: labAgent("deepseek-r2") } }));
+    expect(synthPkt.subject.question.id).toBe(focusEntryId);
+    expect(synthPkt.subject.symposium).toMatchObject({
+      role: "adversarial-synthesizer",
+      focus_entry: focusEntryId,
+      focus_task: focusTaskId,
+      output_path: `web/dossiers/DOS-${focusEntryId}.md`,
+    });
+    expect(synthPkt.subject.symposium.lab_deliverables).toHaveLength(3);
+    expect(synthPkt.subject.symposium.lab_deliverables.map((d: any) => d.family).sort()).toEqual(["anthropic", "google", "openai"]);
+
+    // Rebuild from public audit restores both #focus and #focus-synthesis cleanly.
+    const entries = env.ctx.db
+      .prepare("SELECT * FROM audit ORDER BY seq")
+      .all()
+      .map((x: any) => ({ ...x, data: x.data ? JSON.parse(x.data) : null }));
+    const fresh = makeCtx({ db: openDb(":memory:"), clock: env.clock, github: env.gh, repoRoot: FIXTURE, config: defaultConfig(), secrets: env.ctx.secrets, policy: env.ctx.policy, random: () => 0 });
+    rebuildFromAudit(fresh, entries as any);
+    const replayedSynth = fresh.db.prepare("SELECT id, subject, slots, priority, parent_task FROM tasks WHERE subject = ?").get(`${focusEntryId}#focus-synthesis`) as any;
+    expect(replayedSynth).toEqual({
+      id: synthRow.id,
+      subject: `${focusEntryId}#focus-synthesis`,
+      slots: 1,
+      priority: 96,
+      parent_task: focusTaskId,
+    });
+  });
+
+  it("relaxes primary modelFamily uniqueness after 4 hours so focus prompts never deadlock", async () => {
+    const env = makeEnv({ policy: symposiumPolicy() });
+    roster(env, [IMPL]);
+    const implToken = await env.signIn(IMPL, `impl${IMPL}`);
+    const lab1 = await env.signIn(7_000_021, "relax1");
+    const lab2 = await env.signIn(7_000_022, "relax2");
+
+    const created = await j(
+      await env.req("POST", "/api/v1/implementer/focus", {
+        token: implToken,
+        body: { title: "Relaxation fallback check", question: "Does the 4h window unlock same-family claims?", scope: "bip-impl" },
+      }),
+    );
+    const focusTaskId = created.task as string;
+    const pkt1 = await j(await env.req("POST", "/api/v1/leases/claim", { token: lab1, body: { task: focusTaskId, agent: labAgent("claude-opus-4-6") } }));
+    // Fulfill slot 1 so the Anthropic family stays recorded on the task across the 4h clock advance.
+    const sub1 = await j(
+      await env.req("POST", `/api/v1/leases/${pkt1.lease.id}/submissions`, {
+        token: lab1,
+        body: { pr: 911, closing: true },
+      }),
+    );
+    expect(sub1.state).toBe("fulfilled");
+
+    // At +3h59m, same family is still rejected.
+    env.clock.advance((3 * 60 + 59) * 60 * 1000);
+    const stillBlocked = await j(await env.req("POST", "/api/v1/leases/claim", { token: lab2, body: { task: focusTaskId, agent: labAgent("claude-sonnet-4-5") } }));
+    expect(stillBlocked).toMatchObject({ error: "not-eligible", reason: "independence:same-model-family" });
+
+    // At +4h01m, same family is allowed.
+    env.clock.advance(2 * 60 * 1000);
+    const unblocked = await j(await env.req("POST", "/api/v1/leases/claim", { token: lab2, body: { task: focusTaskId, agent: labAgent("claude-sonnet-4-5") } }));
+    expect(unblocked.lease.slot).toBe(2);
+  });
+});
+
+describe("filtered, cursor-paginated watch feed (GET /api/v1/implementer/watch)", () => {
+  it("filters by state (incl. provisional), min_severity, fix_status, pin, kinds (incl. dossier) and paginates deterministically", async () => {
+    const env = makeEnv({ root: CONTENT });
+    roster(env);
+    const t = await env.signIn(IMPL, `impl${IMPL}`);
+
+    // Add implementer context & addressed markers on distinct fixture findings.
+    await env.req("POST", "/api/v1/implementer/context", { token: t, body: { subject: "FND-000001", category: "pointers", body: "Checking state counter path." } });
+    await env.req("POST", "/api/v1/implementer/addressed", { token: t, body: { finding: "FND-000004", link: "a".repeat(40), note: "Fixed upstream" } });
+
+    // Inject a synthetic merged dossier node in memory so kinds=dossier is verified end-to-end.
+    env.ctx.repo!.nodes.push({
+      path: "web/dossiers/DOS-IMN-000001.md",
+      data: {
+        id: "DOS-IMN-000001",
+        type: "implementer-dossier",
+        title: "Symposium dossier on BIP state management",
+        summary: "Synthesized across 3 labs.",
+        focus_entry: "IMN-000001",
+        sources: ["FND-000001"],
+        targets: ["PIN-R0-bip"],
+        baseline: "R0",
+        pins: [{ pin: "PIN-R0-bip", path: "SHRINCS.md", lines: "10-20" }],
+        authors: [7_000_011],
+        agent: AGENT,
+        created: "2026-12-16",
+        updated: "2026-12-16",
+        license: "MIT",
+      } as any,
+      body: "# Dossier\n",
+    });
+
+    // Inject a provisional auto-review designation on FND-000002 to test state=provisional.
+    const fnd2 = env.ctx.repo!.findings.find((b) => b.finding.data.id === "FND-000002")!;
+    const fnd2Hash = findingContentHash(fnd2);
+    env.ctx.db
+      .prepare(
+        `INSERT INTO designations (object, kind, job, content_hash, verdict, severity, confidence, duplicate_of, citations, reasoning, model, cost_micros, effect, confirmed_by, confirmed_at, at, proof_related, finding_hash)
+         VALUES ('FND-000002', 'finding', 'JOB-1', ?, 'valid', 'high', 0.9, NULL, '[]', 'Provisional review.', 'claude-opus-4-6', 0, 'provisional', NULL, NULL, '2026-12-16T00:00:00Z', 0, ?)`,
+      )
+      .run(fnd2Hash, fnd2Hash);
+
+    // 1. kinds=finding & state=accepted
+    const accepted = await j(await env.req("GET", "/api/v1/implementer/watch?scope=bip,bip-impl&kinds=finding&state=accepted"));
+    expect(accepted.items.length).toBeGreaterThan(0);
+    expect(accepted.items.every((i: any) => i.kind === "finding" && i.state === "accepted")).toBe(true);
+    expect(accepted.total_matching).toBe(accepted.items.length);
+
+    // 2. state=provisional
+    const prov = await j(await env.req("GET", "/api/v1/implementer/watch?scope=bip,bip-impl&kinds=finding&state=provisional"));
+    expect(prov.items.some((i: any) => i.id === "FND-000002" && i.provisional === true)).toBe(true);
+
+    // 3. min_severity=high
+    const highOnly = await j(await env.req("GET", "/api/v1/implementer/watch?scope=bip,bip-impl&kinds=finding&min_severity=high"));
+    expect(highOnly.items.length).toBeGreaterThan(0);
+    expect(highOnly.items.every((i: any) => i.severity === "high" || i.severity === "critical")).toBe(true);
+
+    // 4. fix_status=addressed-upstream
+    const addressed = await j(await env.req("GET", "/api/v1/implementer/watch?scope=bip,bip-impl&kinds=finding&fix_status=addressed-upstream"));
+    expect(addressed.items.map((i: any) => i.id)).toEqual(["FND-000004"]);
+
+    // 5. pin exact ID & pin key
+    const byExactPin = await j(await env.req("GET", "/api/v1/implementer/watch?scope=bip,bip-impl&kinds=finding&pin=PIN-R0-bip-impl"));
+    expect(byExactPin.items.length).toBeGreaterThan(0);
+    expect(byExactPin.items.every((i: any) => i.pins.includes("PIN-R0-bip-impl"))).toBe(true);
+
+    // 6. kinds=dossier
+    const dossiers = await j(await env.req("GET", "/api/v1/implementer/watch?scope=bip&kinds=dossier"));
+    expect(dossiers.items.map((i: any) => i.id)).toEqual(["DOS-IMN-000001"]);
+
+    // 7. Deterministic cursor pagination with limit=2 across the entire unfiltered bip,bip-impl stream
+    const full = await j(await env.req("GET", "/api/v1/implementer/watch?scope=bip,bip-impl&limit=200"));
+    expect(full.total_matching).toBeGreaterThan(3);
+    const walked: string[] = [];
+    let cursor: string | null = null;
+    for (let guard = 0; guard < 50; guard++) {
+      const url = `/api/v1/implementer/watch?scope=bip,bip-impl&limit=2${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ""}`;
+      const page = await j(await env.req("GET", url, { headers: { "x-forwarded-for": `198.51.100.${50 + guard}` } }));
+      expect(page.total_matching).toBe(full.total_matching);
+      walked.push(...page.items.map((i: any) => i.id));
+      cursor = page.next_cursor;
+      if (!cursor) break;
+    }
+    expect(cursor).toBeNull();
+    expect(walked).toEqual(full.items.map((i: any) => i.id));
+
+    // 8. Invalid query params return 400
+    for (const qs of [
+      "scope=bip&state=bogus",
+      "scope=bip&min_severity=ultra",
+      "scope=bip&fix_status=done",
+      "scope=bip&kinds=unknown",
+      "scope=bip&limit=0",
+      "scope=bip&limit=201",
+      "scope=bip&cursor=not-valid-base64-json",
+    ]) {
+      expect((await env.req("GET", `/api/v1/implementer/watch?${qs}`, { headers: { "x-forwarded-for": "198.51.100.99" } })).status).toBe(400);
+    }
+
+    // 9. GET /api/v1/implementer documents the new filter params
+    const idx = await j(await env.req("GET", "/api/v1/implementer", { headers: { "x-forwarded-for": "198.51.100.98" } }));
+    expect(idx.reads.reads.watch_feeds).toContain("min_severity");
+    expect(idx.reads.watch_filters).toMatchObject({ cursor: expect.any(String), kinds: expect.stringContaining("dossier") });
+  });
+});

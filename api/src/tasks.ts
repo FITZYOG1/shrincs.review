@@ -1,6 +1,7 @@
 // Task import from the repo (REQ-301) and synthesis of review slots / unsolicited-finding (REQ-301, REQ-591).
 import { designationLookup, enqueueFromImport } from "./autoreview.ts";
 import { enrollGraveyardMission, isMisalignmentTask, settleMisalignmentRepoDeliverables } from "./graveyard-mission.ts";
+import { isFocusLabTask, isFocusSymposiumTask, maybeSpawnFocusSynthesis } from "./implementers.ts";
 import {
   GUARDRAIL_REASON,
   guardrailPolicy,
@@ -1422,6 +1423,12 @@ function answerIndex(repo: RepoContent): AnswerIndex {
   }
   for (const b of repo.findings) if (!b.withdrawal) add(b.finding.data.id, b.finding.data.task, b.finding.data.lease, b.finding.data.authors);
   for (const c of repo.coverage) add(c.data.id, c.data.task, c.data.lease, c.data.authors);
+  for (const n of repo.nodes) {
+    if (n.data.type === "implementer-dossier") {
+      const d = n.data as unknown as Record<string, unknown>;
+      add(d.id, d.task, d.lease, d.authors);
+    }
+  }
   answerIndexes.set(repo, idx);
   return idx;
 }
@@ -1858,7 +1865,7 @@ export function withheld(
     return reservedByOther ? "in-progress" : null;
   }
   const row = t.synthetic !== undefined ? t : taskRow(ctx, t.id);
-  if (isMisalignmentTask(row)) return null;
+  if (isMisalignmentTask(row) || isFocusSymposiumTask(row)) return null;
   if (answerOf(ctx, t) !== null) return "answered";
   if (readOne<{ x: number }>(
     ctx.db,
@@ -2032,7 +2039,7 @@ export function settleAnswered(
   opts: { duplicateMatch?: string | null } = {},
 ): "retired" | "reopened" | null {
   const t = taskRow(ctx, taskId);
-  if (!t || !answerableKinds(ctx).includes(t.kind) || isMisalignmentTask(t)) return null;
+  if (!t || !answerableKinds(ctx).includes(t.kind) || isMisalignmentTask(t) || isFocusSymposiumTask(t)) return null;
   const ans = answerOf(ctx, t);
   if (ans) noteAnsweredDuplicate(ctx, t);
   const now = iso(ctx.now());
@@ -2132,6 +2139,10 @@ function settleAnsweredTasks(ctx: Ctx, requestId: string, actor: string): void {
     (sql) => sql`SELECT * FROM tasks WHERE kind IN ${sql.in(ak)} AND base_state IN ('open', 'done') ORDER BY id`,
   );
   for (const t of tasks) {
+    if (t.base_state === "open" && isFocusLabTask(t)) {
+      if (maybeSpawnFocusSynthesis(ctx, t, requestId, actor)) t.base_state = "done";
+      continue;
+    }
     const last = lastOp.get(t.id);
     const hasAns = answered.has(t.id);
     if (!hasAns && last !== "task.answered" && t.base_state === "open") continue;
@@ -2179,7 +2190,7 @@ function settleAnsweredTasks(ctx: Ctx, requestId: string, actor: string): void {
     return idx;
   };
   for (const t of tasks) {
-    if (answered.has(t.id) && strictSet.has(t.kind) && !isSourcingTask(t)) {
+    if (answered.has(t.id) && strictSet.has(t.kind) && !isSourcingTask(t) && !isFocusSymposiumTask(t)) {
       idxFor(t.kind).add(t.id, taskDuplicateTexts(ctx, t), questionScopeOf(t));
     }
   }
@@ -2188,7 +2199,7 @@ function settleAnsweredTasks(ctx: Ctx, requestId: string, actor: string): void {
   for (const t of tasks) {
     if (!strictSet.has(t.kind)) continue;
     // Old duplicate retirements must stay closed when a later digest round already exists.
-    if (isSourcingTask(t) || isDigestTask(t)) continue;
+    if (isSourcingTask(t) || isDigestTask(t) || isFocusSymposiumTask(t)) continue;
     const kindIdx = dupByKind.get(t.kind);
     const texts = taskDuplicateTexts(ctx, t);
     const scope = questionScopeOf(t);
@@ -2247,6 +2258,8 @@ export function taskDisplayTitle(t: Pick<TaskRow, "synthetic" | "kind" | "subjec
     if (ask) return `Question: ${ask[1]}`;
     const focus = /^(IMN-\d+)#focus$/.exec(t.subject ?? "");
     if (focus) return `Implementer focus: ${focus[1]}`;
+    const focusSynth = /^(IMN-\d+)#focus-synthesis$/.exec(t.subject ?? "");
+    if (focusSynth) return `Implementer symposium synthesis: ${focusSynth[1]}`;
     if (LEAD_AUTO_ID.test(t.subject ?? "")) return `Follow-up: ${t.subject}`;
   }
   return t.title;
@@ -2320,7 +2333,7 @@ function publicTaskWithheld(
   guardrailHeld?: ReadonlySet<string>,
 ): PublicWithheld | null {
   let withheldReason: PublicWithheld | null = null;
-  if (state === "open" && !isMisalignmentTask(t)) {
+  if (state === "open" && !isMisalignmentTask(t) && !isFocusSymposiumTask(t)) {
     if (strict) {
       if (strict.strictSet.has(t.kind)) {
         withheldReason = strict.sets.answered.has(t.id)

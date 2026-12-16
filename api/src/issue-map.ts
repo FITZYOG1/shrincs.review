@@ -31,6 +31,7 @@ import { mode, pausedScopes } from "./controls.ts";
 import type { Db } from "./db.ts";
 import { QuestionMatchIndex, questionScopeOf } from "./question-match.ts";
 import { isMisalignmentTask } from "./graveyard-mission.ts";
+import { isFocusSymposiumTask } from "./implementers.ts";
 import { GUARDRAIL_REASON, guardrailHeldTaskIds, heldFromAgent, isGuardrailHeld } from "./guardrail.ts";
 import {
   ORG_ADMIN_REFUSAL,
@@ -958,7 +959,7 @@ function evaluateIndexedTask(
     } else if (activeCount > 0) {
       // Multi-slot non-exclusive task with at least one active holder: show as leased so default picker view avoids collision.
       availability = "leased";
-    } else if (isStrict && !isSourcing(item.row) && !isMisalignmentTask(item.row) && item.dup_texts.length > 0) {
+    } else if (isStrict && !isSourcing(item.row) && !isMisalignmentTask(item.row) && !isFocusSymposiumTask(item.row) && item.dup_texts.length > 0) {
       const scope = questionScopeOf(item.row);
       const ansHit = live.answeredDupByKind.get(item.kind)?.matchQuestion(item.dup_texts, scope, item.id);
       if (ansHit) {
@@ -1009,7 +1010,7 @@ function evaluateIndexedTask(
       else if (item.tool_keys.some((k) => !caller.haveToolKeys.has(k))) failReason = "tools";
       else if (
         item.synthetic &&
-        (item.subject?.startsWith("LEAD-auto-") || item.subject?.endsWith("#focus") || item.subject?.endsWith("#question"))
+        (item.subject?.startsWith("LEAD-auto-") || item.subject?.endsWith("#focus") || item.subject?.endsWith("#focus-synthesis") || item.subject?.endsWith("#question"))
       ) {
         if (item.subject_authors.includes(caller.person.id)) {
           failReason = "independence:own-question";

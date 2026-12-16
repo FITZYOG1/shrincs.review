@@ -15,7 +15,7 @@ platform_brand_assets:
   site/public/apple-touch-icon.png: 8192
 kinds:
   area-review: ["findings/FND-*/finding.md", "findings/FND-*/evidence/**", "findings/coverage/COV-*.md"]
-  lead-research: ["findings/FND-*/finding.md", "findings/FND-*/evidence/**", "graveyard/GRV-*.md"]
+  lead-research: ["findings/FND-*/finding.md", "findings/FND-*/evidence/**", "graveyard/GRV-*.md", "web/dossiers/DOS-*.md"]
   refute-attempt: ["findings/FND-*/finding.md", "findings/FND-*/evidence/**", "graveyard/GRV-*.md"]
   unsolicited-finding: ["findings/FND-*/finding.md", "findings/FND-*/evidence/**"]
   finding-review: ["findings/FND-*/reviews/REV-*.md"]

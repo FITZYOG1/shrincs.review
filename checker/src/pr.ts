@@ -526,7 +526,7 @@ export function checkGraveyardTaskRequired(
   return out;
 }
 
-const TASK_BOUND_RECORD_RE = /^(?:findings\/FND-[^/]+\/finding\.md|findings\/coverage\/COV-[^/]+\.md|graveyard\/GRV-[^/]+\.md)$/;
+const TASK_BOUND_RECORD_RE = /^(?:findings\/FND-[^/]+\/finding\.md|findings\/coverage\/COV-[^/]+\.md|graveyard\/GRV-[^/]+\.md|web\/dossiers\/DOS-[^/]+\.md)$/;
 
 /**
  * A new finding, coverage or graveyard record answers the task of the branch it comes on. Its front-matter `task`
