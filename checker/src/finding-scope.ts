@@ -35,7 +35,7 @@ export const HAS_SHRINCS_UPGRADE_NEXUS_RE =
 
 /** Pinned `shrincsnet/bitcoin-dev` paths dedicated purely to the SHRINCS / P2MR / P-521 upgrade. */
 export const PINNED_SHRINCS_UPGRADE_PATH_RE =
-  /^(?:src\/crypto\/(?:shrincs|p21|p521)[^/]*|src\/script\/p2mr[^/]*|doc\/p2mr-pqc\.md|contrib\/p2mr\/|src\/test\/(?:data\/)?[^/]*(?:shrincs|p2mr|p521)[^/]*|test\/functional\/(?:.*\/)?[^/]*(?:shrincs|p2mr|p521)[^/]*)$/i;
+  /^(?:src\/crypto\/(?:shrincs|p21|p521)[^/]*|src\/script\/p2mr[^/]*|doc\/p2mr-pqc\.md|contrib\/p2mr\/.+|src\/test\/(?:data\/)?[^/]*(?:shrincs|p2mr|p521)[^/]*|test\/functional\/(?:.*\/)?[^/]*(?:shrincs|p2mr|p521)[^/]*)$/i;
 
 /**
  * Shared Bitcoin Core files modified for the SHRINCS / P2MR upgrade in `PIN-R4-net-node` (excluding `src/rpc/`).
@@ -178,10 +178,11 @@ export function checkFindingRecordScope(
   const issues: Issue[] = [];
 
   // Rule 0: Every new finding PR must include at least one concrete entry in `pins:` with non-empty `pin` and `path`.
+  // Amendments are exempt: findings merged before this rule have `pins: []` and must stay correctable.
   const concretePins = pins.filter(
     (p) => typeof p.pin === "string" && p.pin.trim().length > 0 && normalizePinPath(p.path).length > 0,
   );
-  if (concretePins.length === 0) {
+  if (!opts.amendment && concretePins.length === 0) {
     issues.push(
       err(
         filePath,
@@ -245,7 +246,7 @@ export function checkFindingRecordScope(
       if (rpcViolation) break;
     }
   }
-  if (rpcViolation) {
+  if (rpcViolation && !opts.amendment) {
     issues.push(err(filePath, "finding.out-of-scope-rpc", rpcViolation));
   }
 
@@ -367,7 +368,7 @@ export function isQtOrGenericNodeOutOfScope(
 
 /**
  * PR-level mission-scope check for added or modified `findings/FND-<id>/finding.md` files.
- * Rules C (excluded pins) and U1 (unsolicited informational) apply to new files only: a `modified` finding is already on the base branch.
+ * Rules 0 (pins required), B1 (RPC paths), C (excluded pins) and U1 (unsolicited informational) apply to new files only: a `modified` finding is already on the base branch.
  * Maintainer PRs (`m/<slug>`) bypass this check; malformed front matter is left to schema validation.
  */
 export function checkFindingMissionScope(

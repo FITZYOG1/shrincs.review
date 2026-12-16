@@ -116,6 +116,13 @@ describe("finding points (§9.2)", () => {
       [3, "review-matched", 50],
     ]);
 
+    // The same closure is free for a low claim, but an overclaim at medium or above is penalised as a refutation.
+    for (const [sev, free] of [["low", true], ["medium", false], ["high", false], ["critical", false]] as const) {
+      const bs = bundle(findingData(F, { claimed_severity: sev }), [reviewRec(F, 2, "trivial", "informational"), reviewRec(F, 3, "trivial", "informational")]);
+      const ds = findingPoints(bs, { ...deriveFinding(bs, ctx()), state: "refuted", refutation_kind: "trivial" }, real, { ctx: ctx() });
+      expect(ds.some((d) => d.event === "finding-refuted" && d.person === 1), sev).toBe(!free);
+    }
+
     // Pair cap stops the 4th paid review for reviewer 2.
     const capped = findingPoints(b, o, real, { ctx: ctx(), history: { pairPaid: (r) => (r === 2 ? 3 : 0) } });
     expect(of(capped)).toEqual([[3, "review-matched", 50]]);

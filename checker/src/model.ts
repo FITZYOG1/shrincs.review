@@ -546,7 +546,7 @@ export interface PointsPolicy {
   /** Maximum multiples of base matching-review award pooled across counted supporting reviewers on an accepted finding (points-9). Optional. */
   accept_review_pool_max_multiples?: number;
   review_matched_duplicate: number;
-  /** Flat matched-review credit for counted reviewers who voted "trivial" on a finding closed as trivial (non-punitive; pair-capped). */
+  /** Flat matched-review credit for counted reviewers who voted "trivial" on a low or informational finding closed as trivial (non-punitive; pair-capped). */
   review_matched_trivial?: number;
   /** Penalty on counted reviewers who voted "valid" on a finding that is ultimately refuted (points-8). Optional. */
   review_mismatched_accept?: Record<Severity, number>;

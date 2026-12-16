@@ -170,7 +170,7 @@ describe("auto-review designation", () => {
     expect(allAudit(s.env.ctx.db).some((e) => e.op === "auto-review.confirm")).toBe(true);
   });
 
-  it("high/critical rejections (invalid, out-of-scope, trivial) stay provisional until confirmed and trivial settles non-punitively", async () => {
+  it("high/critical rejections (invalid, out-of-scope, trivial) stay provisional until confirmed, and a trivial high claim is still penalised", async () => {
     for (const v of ["invalid", "out-of-scope", "trivial"] as const) {
       const s = setup();
       const [job] = await queueAndDispatch(s, "finding");
@@ -185,11 +185,8 @@ describe("auto-review designation", () => {
         s.env.ctx.db,
         "SELECT centipoints, event FROM ledger WHERE subject = 'FND-000004' AND event = 'finding-refuted'",
       );
-      if (v === "trivial") {
-        expect(finderPenalty).toEqual([]);
-      } else {
-        expect(finderPenalty.length).toBeGreaterThan(0);
-      }
+      // FND-000004 is claimed high: only low and informational claims close as trivial without a penalty.
+      expect(finderPenalty.length, `${v} penalty`).toBeGreaterThan(0);
     }
   });
 

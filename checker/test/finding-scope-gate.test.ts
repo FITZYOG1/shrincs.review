@@ -231,6 +231,33 @@ describe("Rule 0 & Rule B: finding.pin-required, finding.out-of-scope-rpc, and f
     expect(specPinned).toEqual([]);
   });
 
+  it("lets merged findings with no pins or an RPC pin be amended, while new and renamed files are rejected", () => {
+    const rules = (data: Record<string, unknown>, status: "added" | "modified" | "renamed") => {
+      const md = findingMd(data);
+      return checkFindingMissionScope({ [FND_PATH]: md }, [{ path: FND_PATH, status, bytes: md.length }], policy, {
+        branch: parseBranch("a/FND-090001"),
+      }).map((i) => i.rule);
+    };
+    const noPins = { title: "SHRINCS.md wording", summary: "Corrected summary.", claim: "Claim.", targets: ["SPC-rationale"], pins: [] };
+    expect(rules(noPins, "modified")).toEqual([]);
+    expect(rules(noPins, "added")).toEqual(["finding.pin-required"]);
+    expect(rules(noPins, "renamed")).toEqual(["finding.pin-required"]);
+
+    const rpc = {
+      title: "P2MR field in src/rpc/blockchain.cpp", summary: "P2MR output.", claim: "P2MR type is misreported.",
+      targets: ["IMP-net-node"], pins: [{ pin: "PIN-R4-net-node", path: "src/script/p2mr.cpp", lines: "10-20" }],
+    };
+    expect(rules(rpc, "modified")).toEqual([]);
+    expect(rules(rpc, "added")).toEqual(["finding.out-of-scope-rpc"]);
+  });
+
+  it("accepts files under contrib/p2mr/ as dedicated upgrade paths", () => {
+    expect(runScope({
+      title: "Vector generator drops a case", summary: "The generator skips the last key.", claim: "The last key is never written.",
+      targets: ["IMP-net-node"], pins: [{ pin: "PIN-R4-net-node", path: "contrib/p2mr/gen_hybrid_secp256k1_vectors.py", lines: "10-20" }],
+    })).toEqual([]);
+  });
+
   it("removes prose keyword bypass on net-node: rejects unmodified Core paths even when prose mentions SHRINCS/P2MR", () => {
     for (const [path, symbol] of [
       ["src/wallet/spend.cpp", "CreateTransactionInternal"],

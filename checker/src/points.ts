@@ -272,6 +272,10 @@ export function findingPoints(bundle: FindingBundle, outcome: FindingOutcome, pp
   const supporters = counted.filter((x) => x.verdict === "valid" || x.verdict === "valid-narrower");
   const refuters = counted.filter((r) => r.verdict === "invalid" || r.verdict === "not-reproducible" || r.verdict === "out-of-scope" || r.verdict === "trivial");
 
+  // Only low and informational claims close without a penalty: a trivial observation claimed at medium or above is an
+  // overclaim and settles like any other refutation.
+  const trivialIsFree = outcome.refutation_kind === "trivial" && (f.claimed_severity === "informational" || f.claimed_severity === "low");
+
   const trivialRefutation = () => {
     // Non-punitive closure for non-actionable nits: 0 finder penalty, flat pair-capped review-matched pay for trivial voters.
     const pay = pp.review_matched_trivial ?? 50;
@@ -380,12 +384,12 @@ export function findingPoints(bundle: FindingBundle, outcome: FindingOutcome, pp
       break;
     }
     case "refuted":
-      if (outcome.refutation_kind === "trivial") trivialRefutation();
+      if (trivialIsFree) trivialRefutation();
       else refutation(f.claimed_severity);
       break;
     case "withdrawn":
       if (outcome.withdrawn_after_refutation) {
-        if (outcome.refutation_kind === "trivial") trivialRefutation();
+        if (trivialIsFree) trivialRefutation();
         else refutation(f.claimed_severity);
       }
       break;

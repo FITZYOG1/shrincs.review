@@ -944,7 +944,11 @@ function validateDraft(ctx: Ctx, a: Record<string, unknown>) {
           : String(parsed.data.created ?? "");
       const title = typeof parsed.data.title === "string" ? parsed.data.title : "";
       issues.push(...checkPlainWriting(path, created, title, parsed.body));
-      issues.push(...checkFindingRecordScope(path, parsed.data, { branch, body: parsed.body, policy: ctx.policy }));
+      issues.push(...checkFindingRecordScope(path, parsed.data, {
+        branch, body: parsed.body, policy: ctx.policy,
+        // As in the gate: a finding already on main is an amendment.
+        amendment: ctx.repo?.findings.some((b) => b.finding.path === path) ?? false,
+      }));
     }
     issues.push(...lintContent(parsed.body, path, ctx.policy.contentLint));
     const taskBounds = followUpTaskBounds(ctx.repo?.tasks ?? []);
