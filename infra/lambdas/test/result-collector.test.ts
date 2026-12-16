@@ -335,6 +335,64 @@ describe("result-collector", () => {
     expect(o.title).toBe("shrincs-job/harness-untrusted: timed_out");
     expect(o.summary).toContain("reason: timeout");
   });
+
+  it("validates optional attestation fields in shrincs-result-1 manifest and emits execution.attested to internal API", async () => {
+    const hash = "a".repeat(64);
+    const exp = { instance_id: IID, job_type: "harness-untrusted" };
+    expect(parseManifest(manifest({ object_id: "FND-000123", content_hash: hash, toolchain_digest: "sha256:deadbeef" }), exp))
+      .toMatchObject({ object_id: "FND-000123", content_hash: hash, toolchain_digest: "sha256:deadbeef" });
+    expect(() => parseManifest(manifest({ content_hash: "not-hex" }), exp)).toThrow(ResultError);
+
+    const emitted: Array<{ event: Record<string, unknown>; deliveryKey: string }> = [];
+    const longLog = Buffer.from(`${"X".repeat(5000)}\n`);
+    const enrichedManifest = manifest({ object_id: "FND-000123", content_hash: hash, toolchain_digest: "sha256:abc123" });
+    const { c, deps, j } = await setup(
+      job({ check_run_id: 91, object_id: "FND-000123", content_hash: hash }),
+      archive([["manifest.json", enrichedManifest], ["log.txt", longLog]]),
+    );
+    deps.api = {
+      postEvent: async (event, deliveryKey) => {
+        emitted.push({ event: event as unknown as Record<string, unknown>, deliveryKey });
+      },
+    };
+    expect(await c.handle(s3Event())).toEqual([`collected:${j.job_id}`]);
+    expect(emitted).toHaveLength(1);
+    expect(emitted[0]!.deliveryKey).toBe(`exec-${j.job_id}`);
+    expect(emitted[0]!.event).toMatchObject({
+      type: "execution.attested",
+      delivery_key: `exec-${j.job_id}`,
+      object: "FND-000123",
+      content_hash: hash,
+      job_type: "harness-untrusted",
+      status: "passed",
+      exit_code: 0,
+      duration_s: 42,
+      toolchain_digest: "sha256:abc123",
+      check_url: "https://github.com/shrincsnet/shrincs.review/runs/91",
+    });
+    expect(Buffer.byteLength(String(emitted[0]!.event.log_excerpt), "utf8")).toBeLessThanOrEqual(4096);
+  });
+
+  it("emits a timeout execution.attested event on closeWithout(timed_out)", async () => {
+    const hash = "b".repeat(64);
+    const emitted: Array<{ event: Record<string, unknown>; deliveryKey: string }> = [];
+    const { c, deps, j } = await setup(job({ check_run_id: 92, object_id: "TVS-000001", content_hash: hash, job_type: "crosstest" }));
+    deps.api = {
+      postEvent: async (event, deliveryKey) => {
+        emitted.push({ event: event as unknown as Record<string, unknown>, deliveryKey });
+      },
+    };
+    expect(await c.closeWithout(IID, "timed_out", "timeout")).toBe(`timed_out:${j.job_id}`);
+    expect(emitted).toHaveLength(1);
+    expect(emitted[0]!.event).toMatchObject({
+      type: "execution.attested",
+      object: "TVS-000001",
+      content_hash: hash,
+      job_type: "crosstest",
+      status: "timeout",
+      exit_code: -1,
+    });
+  });
 });
 
 describe("result-collector main", () => {

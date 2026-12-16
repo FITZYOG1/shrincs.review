@@ -1,5 +1,6 @@
 // Profile, reports, ledger, admin controls, badge actions and internal (HMAC) operations.
 import { applyResult } from "./autoreview.ts";
+import { recordExecutionAttestation } from "./attestations.ts";
 import type { HeldIdsResult, LeaseVerifyResult, QuotaResult } from "@shrincs/checker/internal-dto";
 import { verifyInternal } from "@shrincs/checker/internal-hmac";
 import { Effect } from "effect";
@@ -924,6 +925,8 @@ export function handleEvent(ctx: Ctx, ev: Record<string, unknown>, requestId: st
     }
     case "auto-review.result":
       return applyResult(ctx, ev, requestId);
+    case "execution.attested":
+      return recordExecutionAttestation(ctx, ev, requestId);
     case "question.needs-expert": {
       const object = String(ev.object);
       runSqlSync(

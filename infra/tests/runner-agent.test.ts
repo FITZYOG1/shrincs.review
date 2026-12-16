@@ -223,4 +223,29 @@ describe.skipIf(!BASH)("run-harness.sh", () => {
     expect(run(setup({}, [], { jobRaw: JSON.stringify({ schema: "shrincs-job-1", evidence_dirs: ["../../etc"] }) })).code).toBe(4);
     expect(run(setup({}, [], { jobRaw: JSON.stringify({ schema: "shrincs-job-1" }) })).code).toBe(4);
   });
+
+  it("executes declarative witness.json (shrincs-witness/1) and checks expected_exit", () => {
+    const wPass = JSON.stringify({
+      schema: "shrincs-witness/1",
+      kind: "python",
+      entry: "repro.py",
+      pins: ["PIN-R4-libshrincs"],
+      expected_exit: 0,
+      timeout_sec: 30,
+    });
+    const rPass = run(setup({
+      [`${E1}/witness.json`]: wPass,
+      [`${E1}/repro.py`]: "print('witness ok')\n",
+    }, [E1]));
+    expect(rPass.code, rPass.out).toBe(0);
+    expect(rPass.out).toContain("witness ok");
+    expect(rPass.out).toContain(`end ${E1} result=pass exit=0`);
+
+    const rFail = run(setup({
+      [`${E1}/witness.json`]: wPass,
+      [`${E1}/repro.py`]: "import sys; sys.exit(2)\n",
+    }, [E1]));
+    expect(rFail.code, rFail.out).toBe(1);
+    expect(rFail.out).toContain("mismatch");
+  });
 });

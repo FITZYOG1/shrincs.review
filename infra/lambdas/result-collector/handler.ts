@@ -9,9 +9,20 @@
 // reach the checks port (GitHub) and never write to the public artifacts bucket.
 import * as Effect from "effect/Effect";
 import { checkName, jobByInstance, INSTANCE_ID_RE, type JobRecord, type JobState } from "../dispatcher/jobs.ts";
-import type { CollectorDeps, UpdateCheckRunParams } from "./ports.ts";
+import type { CollectorDeps, ExecutionAttestedPayload, UpdateCheckRunParams } from "./ports.ts";
 import { decompress, parseManifest, readTar, ResultError } from "./result.ts";
 import { sanitizeLog, wrapLog } from "./sanitize.ts";
+
+export const ATTESTATION_LOG_EXCERPT_MAX_BYTES = 4096;
+
+/** Truncate UTF-8 text to at most `maxBytes` bytes without splitting a multi-byte character. */
+export function truncateUtf8Bytes(text: string, maxBytes: number): string {
+  const buf = Buffer.from(text, "utf8");
+  if (buf.byteLength <= maxBytes) return text;
+  let end = maxBytes;
+  while (end > 0 && (buf[end]! & 0xc0) === 0x80) end--;
+  return buf.subarray(0, end).toString("utf8");
+}
 
 export const REASONS = [
   "superseded", "input-too-large", "staging-failed", "timeout", "terminated-without-result", "cap-exceeded",
@@ -62,7 +73,7 @@ function iso(d: Date): string {
 type CollectorStage =
   | "lookup-job" | "reuse-check" | "open-check" | "store-check" | "reread-job" | "close-late-check"
   | "claim-job" | "read-result" | "release-claim" | "publish-log" | "settle-job" | "complete-check" | "create-completed-check"
-  | "mark-check-completed";
+  | "mark-check-completed" | "emit-attestation";
 
 /** Outcome of the single-collection guard. A duplicate carries the row as read before the failed claim. */
 type Claim =
@@ -149,19 +160,62 @@ export class Collector {
     this: Collector, job: JobRecord, claimedIn: JobState, conclusion: Conclusion, fields: Partial<JobRecord>,
   ) {
     yield* this.releaseOnFailure(job, claimedIn, this.collectorIO("settle-job", () => this.d.jobs.updateItem(job.job_id, { ...fields, conclusion })));
-    yield* this.completeCheck({ ...job, ...fields, conclusion }, conclusion);
+    return yield* this.completeCheck({ ...job, ...fields, conclusion }, conclusion);
   });
 
   private readonly completeCheck = Effect.fnUntraced(function* (this: Collector, job: JobRecord, conclusion: Conclusion) {
-    if (job.test) return; // test rows never touch GitHub
+    if (job.test) return undefined as number | undefined; // test rows never touch GitHub
     const p = this.completion(job, conclusion);
-    const id = job.check_run_id;
-    if (id !== undefined) yield* this.collectorIO("complete-check", () => this.d.checks.updateCheckRun(id, p));
+    let id = job.check_run_id;
+    if (id !== undefined) yield* this.collectorIO("complete-check", () => this.d.checks.updateCheckRun(id!, p));
     else {
       const created = yield* this.collectorIO("create-completed-check", () => this.d.checks.createCheckRun({ name: checkName(job.job_type), head_sha: job.head_sha, external_id: job.job_id, ...p }));
+      id = created.id;
       yield* this.collectorIO("store-check", () => this.d.jobs.updateItem(job.job_id, { check_run_id: created.id }, { attribute_not_exists: ["check_run_id"] }));
     }
     yield* this.collectorIO("mark-check-completed", () => this.d.jobs.updateItem(job.job_id, { check_completed_at: iso(this.d.now()) }, { attribute_not_exists: ["check_completed_at"] }));
+    return id;
+  });
+
+  private readonly emitAttestation = Effect.fnUntraced(function* (
+    this: Collector,
+    job: JobRecord,
+    opts: {
+      objectId?: string;
+      contentHash?: string;
+      status: ExecutionAttestedPayload["status"];
+      exitCode: number;
+      durationS: number;
+      toolchainDigest?: string;
+      logExcerpt: string;
+      checkRunId?: number;
+      logUrl?: string;
+      at: string;
+    },
+  ) {
+    if (job.test || !this.d.api) return;
+    const object = opts.objectId ?? job.object_id;
+    if (!object) return;
+    const contentHash = opts.contentHash ?? job.content_hash ?? job.head_sha;
+    const deliveryKey = `exec-${job.job_id}`;
+    const checkUrl = opts.checkRunId !== undefined
+      ? `https://github.com/${this.d.config.repo}/runs/${opts.checkRunId}`
+      : (opts.logUrl ?? "");
+    const payload: ExecutionAttestedPayload = {
+      type: "execution.attested",
+      delivery_key: deliveryKey,
+      object,
+      content_hash: contentHash,
+      job_type: job.job_type,
+      status: opts.status,
+      exit_code: opts.exitCode,
+      duration_s: opts.durationS,
+      toolchain_digest: opts.toolchainDigest ?? null,
+      log_excerpt: truncateUtf8Bytes(opts.logExcerpt, ATTESTATION_LOG_EXCERPT_MAX_BYTES),
+      check_url: checkUrl,
+      at: opts.at,
+    };
+    yield* this.collectorIO("emit-attestation", () => this.d.api!.postEvent(payload, deliveryKey));
   });
 
   /**
@@ -211,11 +265,23 @@ export class Collector {
     if (claim.outcome === "unknown-instance") return claim.outcome;
     if (claim.outcome === "duplicate") return yield* this.duplicate(claim.job);
     const job = claim.job;
-    yield* this.settle(job, claimedIn, outcome, {
+    const finishedAt = job.finished_at ?? iso(this.d.now());
+    const checkRunId = yield* this.settle(job, claimedIn, outcome, {
       state: outcome === "cancelled" ? "CANCELLED" : outcome === "timed_out" ? "TIMED_OUT" : "FAILED",
       reason: reason ?? (outcome === "timed_out" ? "timeout" : job.reason),
-      finished_at: job.finished_at ?? iso(this.d.now()),
+      finished_at: finishedAt,
     });
+    if (outcome === "timed_out") {
+      const durationS = job.started_at ? Math.max(0, Math.round((Date.parse(finishedAt) - Date.parse(job.started_at)) / 1000)) : 0;
+      yield* this.emitAttestation(job, {
+        status: "timeout",
+        exitCode: -1,
+        durationS,
+        logExcerpt: "",
+        checkRunId,
+        at: finishedAt,
+      });
+    }
     return `${outcome}:${job.job_id}`;
   });
 
@@ -262,8 +328,10 @@ export class Collector {
     );
     const now = iso(this.d.now());
     let log_url: string | undefined;
+    let sanitizedLogText = "";
     if (manifest && !job.test) {
       const { text, truncated } = sanitizeLog(logBytes ?? new Uint8Array(), this.d.config.logMaxBytes);
+      sanitizedLogText = text;
       const logKey = `logs/${job.job_id}/${instanceId}.txt`;
       yield* this.releaseOnFailure(job, "RUNNING", this.collectorIO("publish-log", () => this.d.s3.putObject({
         Bucket: this.d.config.artifactsBucket, Key: logKey, Body: wrapLog(text, { job_id: job.job_id, job_type: job.job_type, pr: job.pr, head_sha: job.head_sha, repo: this.d.config.repo }, truncated),
@@ -274,11 +342,25 @@ export class Collector {
     const conclusion: Conclusion = manifest?.status === "passed" ? "success" : "failure";
     const state: JobState = manifest && manifest.status !== "error" ? "DONE" : "FAILED";
     const result = manifest ? { status: manifest.status, exit_code: manifest.exit_code, duration_s: manifest.duration_s, ...(manifest.tests ? { tests: manifest.tests } : {}) } : job.result;
-    yield* this.settle(job, "RUNNING", conclusion, {
+    const checkRunId = yield* this.settle(job, "RUNNING", conclusion, {
       state, finished_at: now, ...(result ? { result } : {}),
       ...(invalid ? { reason: invalid } : {}),
       ...(log_url ? { log_url } : {}),
     });
+    if (manifest) {
+      yield* this.emitAttestation(job, {
+        objectId: manifest.object_id,
+        contentHash: manifest.content_hash,
+        status: manifest.status,
+        exitCode: manifest.exit_code,
+        durationS: manifest.duration_s,
+        toolchainDigest: manifest.toolchain_digest,
+        logExcerpt: sanitizedLogText,
+        checkRunId,
+        logUrl: log_url,
+        at: now,
+      });
+    }
     return `${invalid ?? "collected"}:${job.job_id}`;
   });
 }

@@ -75,7 +75,17 @@ describe("dispatcher main", () => {
     expect(await table.get("jobs", { job_id: jobId(7, "harness-untrusted", SHA) })).toMatchObject({ state: "RUNNING", instance_id: inst!.id });
     expect(quota).toEqual([true]);
     const jobJson = JSON.parse((await store.get("staging", `jobs/${ROLE}:${inst!.id}/job.json`))!.toString());
-    expect(jobJson).toEqual({ schema: "shrincs-job-1", job_id: jobId(7, "harness-untrusted", SHA), instance_id: inst!.id, job_type: "harness-untrusted", timeout_minutes: 15, evidence_dirs: ["findings/FND-000010/evidence"], test: null });
+    expect(jobJson).toEqual({
+      schema: "shrincs-job-1",
+      job_id: jobId(7, "harness-untrusted", SHA),
+      instance_id: inst!.id,
+      job_type: "harness-untrusted",
+      timeout_minutes: 15,
+      evidence_dirs: ["findings/FND-000010/evidence"],
+      object_id: "FND-000010",
+      content_hash: expect.stringMatching(/^[0-9a-f]{64}$/),
+      test: null,
+    });
   });
 
   it("quarantine: a test message streams the fixture from S3 (no GitHub, no Task API) and writes job.json", async () => {
